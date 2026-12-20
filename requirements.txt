@@ -6,3 +6,5 @@ langchain-community
 pydantic
 numpy
 python-dotenv
+langchain-huggingface
+sentence-transformers
