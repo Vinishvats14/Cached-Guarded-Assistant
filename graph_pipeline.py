@@ -13,7 +13,6 @@ load_dotenv()
 
 semantic_cache = SemanticCache(similarity_threshold=0.90, ttl_seconds=3600)
 
-# Sample internal knowledge base (aap iski jagah Chroma / FAISS / pgvector / DB connect kar sakte hain)
 SAMPLE_DOCS = [
     {
         "id": "doc_1",
@@ -54,7 +53,6 @@ class AssistantState(TypedDict):
     latency_ms: float
 
 
-
 def _get_llm() -> ChatGoogleGenerativeAI | None:
     api_key = os.getenv("GOOGLE_API_KEY")
 
@@ -79,7 +77,6 @@ def node_pii_mask(state: AssistantState) -> Dict[str, Any]:
         "steps_executed": steps,
     }
 
-
 def node_cache_lookup(state: AssistantState) -> Dict[str, Any]:
     cached_ans, score = semantic_cache.lookup(state["sanitized_query"])
     steps = list(state.get("steps_executed", [])) + ["semantic_cache_lookup"]
@@ -96,7 +93,6 @@ def node_cache_lookup(state: AssistantState) -> Dict[str, Any]:
         "steps_executed": steps,
     }
 
-
 def route_after_cache(state: AssistantState) -> str:
     return "unmask_pii" if state.get("cache_hit") else "retrieve"
 
@@ -110,15 +106,12 @@ def node_retrieve(state: AssistantState) -> Dict[str, Any]:
         scored.append((overlap, doc["content"]))
     scored.sort(key=lambda x: x[0], reverse=True)
     top_docs = [content for overlap, content in scored[:2] if overlap > 0]
-    if not top_docs:
-        top_docs = [SAMPLE_DOCS[0]["content"]]
 
     steps = list(state.get("steps_executed", [])) + ["retrieve"]
     return {
         "retrieved_docs": top_docs,
         "steps_executed": steps,
     }
-
 
 def node_grade_docs(state: AssistantState) -> Dict[str, Any]:
     llm = _get_llm()
@@ -128,7 +121,9 @@ def node_grade_docs(state: AssistantState) -> Dict[str, Any]:
         grader = llm.with_structured_output(RelevanceGrade)
         for doc in state["retrieved_docs"]:
             verdict = grader.invoke(
-                f"Question: {state['sanitized_query']}\nContext Chunk: {doc}\nDoes this chunk help answer the question?"
+                f"Question: {state['sanitized_query']}\n"
+                f"Context Chunk: {doc}\n"
+                f"Does this chunk help answer the question?"
             )
             if verdict.is_relevant:
                 relevant.append(doc)
@@ -173,7 +168,6 @@ def node_generate_grounded(state: AssistantState) -> Dict[str, Any]:
         "steps_executed": steps,
     }
 
-
 def node_fallback_response(state: AssistantState) -> Dict[str, Any]:
     # Hallucination rokne ke liye honest low-confidence / fallback response
     fallback_msg = (
@@ -187,7 +181,6 @@ def node_fallback_response(state: AssistantState) -> Dict[str, Any]:
         "steps_executed": steps,
     }
 
-
 def node_unmask_pii(state: AssistantState) -> Dict[str, Any]:
     restored = unmask_pii(state["draft_answer"], state.get("pii_map", {}))
     elapsed_ms = round((time.perf_counter() - state["start_time"]) * 1000, 2)
@@ -197,7 +190,6 @@ def node_unmask_pii(state: AssistantState) -> Dict[str, Any]:
         "latency_ms": elapsed_ms,
         "steps_executed": steps,
     }
-
 
 def build_assistant_graph():
     workflow = StateGraph(AssistantState)

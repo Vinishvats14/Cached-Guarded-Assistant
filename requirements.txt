@@ -8,3 +8,14 @@ numpy
 python-dotenv
 langchain-huggingface
 sentence-transformers
+
+sqlalchemy>=2.0
+psycopg[binary]>=3.2
+pgvector
+python-dotenv
+
+pymupdf
+python-docx
+python-multipart
+
+langchain-text-splitters

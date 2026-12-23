@@ -3,6 +3,9 @@
 venv/
 env/
 
+uploads/
+__pycache__/ 
+
 # Environment variables & secrets
 .env
 .env.*

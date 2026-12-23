@@ -1,6 +1,24 @@
 from fastapi import FastAPI
 from pydantic import BaseModel, Field
+import io
+import os
+import zipfile
+import logging
 
+from pathlib import Path
+from uuid import uuid4
+
+from fastapi import (
+    UploadFile,
+    File,
+    HTTPException,
+    Depends
+)
+
+from sqlalchemy.orm import Session
+
+from database.connection import get_db
+from database.models import Document
 from graph_pipeline import assistant_app, semantic_cache
 
 app = FastAPI(title="Reliability-First Knowledge Assistant")
@@ -9,6 +27,55 @@ app = FastAPI(title="Reliability-First Knowledge Assistant")
 class AskRequest(BaseModel):
     query: str = Field(..., min_length=1, description="User question")
 
+class DocumentUploadResponse(BaseModel):
+    document_id: int
+    filename: str
+    status: str
+    message: str
+
+MAX_FILE_SIZE = 20 * 1024 * 1024  # 20 MB
+
+ALLOWED_EXTENSIONS = {".pdf", ".docx", ".txt"}
+
+logger = logging.getLogger(__name__)
+
+@app.post(
+    "/documents/upload",
+    response_model=DocumentUploadResponse
+) 
+def upload_document(
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db)
+):
+    original_filename = Path(
+        (file.filename or "").replace("\\", "/")
+    ).name
+
+    extension = Path(original_filename).suffix.lower()
+
+    # 1. Validate file extension
+    if extension not in ALLOWED_EXTENSIONS:
+        raise HTTPException(
+            status_code=415,
+            detail="Only PDF, DOCX and TXT files are allowed."
+        )
+
+    # 2. Check file size
+    file.file.seek(0, os.SEEK_END)
+    file_size = file.file.tell()
+    file.file.seek(0)
+
+    if file_size == 0:
+        raise HTTPException(
+            status_code=400,
+            detail="Uploaded file is empty."
+        )
+
+    if file_size > MAX_FILE_SIZE:
+        raise HTTPException(
+            status_code=413,
+            detail="Maximum file size is 20 MB."
+        )
 
 @app.post("/ask")
 def ask_knowledge_assistant(payload: AskRequest):
