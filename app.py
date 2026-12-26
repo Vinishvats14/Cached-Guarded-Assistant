@@ -1,4 +1,4 @@
-from fastapi import FastAPI
+from fastapi import BackgroundTasks, FastAPI
 from pydantic import BaseModel, Field
 import io
 import os
@@ -20,6 +20,7 @@ from sqlalchemy.orm import Session
 from database.connection import get_db
 from database.models import Document
 from graph_pipeline import assistant_app, semantic_cache
+from ingestion.indexer import index_document
 
 app = FastAPI(title="Reliability-First Knowledge Assistant")
 
@@ -44,6 +45,7 @@ logger = logging.getLogger(__name__)
     response_model=DocumentUploadResponse
 ) 
 def upload_document(
+    background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
     db: Session = Depends(get_db)
 ):
@@ -76,6 +78,42 @@ def upload_document(
             status_code=413,
             detail="Maximum file size is 20 MB."
         )
+
+    upload_dir = Path(__file__).resolve().parent / "uploads"
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    storage_path = upload_dir / f"{uuid4().hex}{extension}"
+    content = file.file.read()
+
+    try:
+        with storage_path.open("xb") as uploaded_file:
+            uploaded_file.write(content)
+
+        document = Document(
+            content_type=file.content_type or "application/octet-stream",
+            file_size_bytes=file_size,
+            storage_path=str(storage_path),
+            status="processing",
+            document_metadata={"filename": original_filename},
+        )
+        db.add(document)
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        storage_path.unlink(missing_ok=True)
+        logger.exception("Could not persist uploaded document")
+        raise HTTPException(
+            status_code=500,
+            detail="Could not save uploaded document."
+        ) from exc
+
+    background_tasks.add_task(index_document, document.id, str(storage_path))
+
+    return DocumentUploadResponse(
+        document_id=document.id,
+        filename=original_filename,
+        status=document.status,
+        message="Upload saved; document indexing started.",
+    )
 
 @app.post("/ask")
 def ask_knowledge_assistant(payload: AskRequest):
