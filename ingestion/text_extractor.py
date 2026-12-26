@@ -1,7 +1,7 @@
 from pathlib import Path
 from typing import Any, TypedDict
 
-import fitz  # PyMuPDF
+import pymupdf as fitz  # PyMuPDF
 from docx import Document as DocxDocument
 
 

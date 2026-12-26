@@ -14,7 +14,7 @@ from fastapi import (
     HTTPException,
     Depends
 )
-
+from ingestion.ingestion_service import process_document
 from sqlalchemy.orm import Session
 
 from database.connection import get_db
@@ -24,6 +24,16 @@ from ingestion.indexer import index_document
 
 app = FastAPI(title="Reliability-First Knowledge Assistant")
 
+class SourceReference(BaseModel):
+    document_id: int
+    filename: str
+    page_number: int | None
+
+
+class AskResponse(BaseModel):
+    answer: str
+    sources: list[SourceReference] = []
+    observability: dict = {}
 
 class AskRequest(BaseModel):
     query: str = Field(..., min_length=1, description="User question")
@@ -106,17 +116,18 @@ def upload_document(
             detail="Could not save uploaded document."
         ) from exc
 
-    background_tasks.add_task(index_document, document.id, str(storage_path))
+    background_tasks.add_task(process_document, document.id, str(storage_path))
 
     return DocumentUploadResponse(
         document_id=document.id,
         filename=original_filename,
         status=document.status,
-        message="Upload saved; document indexing started.",
+        message="Upload saved; document processing started.",
     )
 
-@app.post("/ask")
+@app.post("/ask", response_model=AskResponse)
 def ask_knowledge_assistant(payload: AskRequest):
+
     initial_state = {
         "raw_query": payload.query,
         "sanitized_query": "",
@@ -125,6 +136,7 @@ def ask_knowledge_assistant(payload: AskRequest):
         "cache_similarity": 0.0,
         "retrieved_docs": [],
         "relevant_docs": [],
+        "sources": [],
         "fallback_used": False,
         "draft_answer": "",
         "final_answer": "",
@@ -135,9 +147,10 @@ def ask_knowledge_assistant(payload: AskRequest):
 
     result = assistant_app.invoke(initial_state)
 
-    return {
-        "answer": result["final_answer"],
-        "observability": {
+    return AskResponse(
+        answer=result["final_answer"],
+        sources=result.get("sources", []),
+        observability={
             "latency_ms": result["latency_ms"],
             "cache_hit": result["cache_hit"],
             "cache_similarity": result["cache_similarity"],
@@ -146,8 +159,8 @@ def ask_knowledge_assistant(payload: AskRequest):
             "sanitized_query_used": result["sanitized_query"],
             "relevant_chunks_count": len(result["relevant_docs"]),
             "steps_executed": result["steps_executed"],
-        },
-    }
+        }
+    )
 
 
 @app.get("/metrics")

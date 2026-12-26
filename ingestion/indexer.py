@@ -2,9 +2,9 @@ import logging
 
 from database.connection import SessionLocal
 from database.models import Document, DocumentChunk
-from ingestion.chunker import chunk_document_pages
+from ingestion.chunker import create_chunks
 from ingestion.document_loader import load_document_pages
-from ingestion.embedding_service import embed_documents
+from ingestion.embedding_service import generate_embeddings
 
 logger = logging.getLogger(__name__)
 
@@ -18,11 +18,11 @@ def index_document(document_id: int, storage_path: str) -> None:
             return
 
         pages = load_document_pages(storage_path)
-        chunks = chunk_document_pages(pages)
+        chunks = create_chunks(pages)
         if not chunks:
             raise ValueError("No extractable text found in uploaded document")
 
-        embeddings = embed_documents([content for _, _, content in chunks])
+        embeddings = generate_embeddings([content for _, _, content in chunks])
         db.add_all([
             DocumentChunk(
                 document_id=document_id,

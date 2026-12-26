@@ -9,6 +9,10 @@ from pydantic import BaseModel, Field
 from pii_masker import mask_pii, unmask_pii
 from semantic_cache import SemanticCache
 
+from database.connection import SessionLocal
+from ingestion.embedding_service import generate_embedding
+from retrieval.vector_store import search_similar_chunks
+
 load_dotenv()
 
 semantic_cache = SemanticCache(similarity_threshold=0.90, ttl_seconds=3600)
@@ -41,17 +45,45 @@ class AssistantState(TypedDict):
     raw_query: str
     sanitized_query: str
     pii_map: Dict[str, str]
+
     cache_hit: bool
     cache_similarity: float
-    retrieved_docs: List[str]
-    relevant_docs: List[str]
+    retrieved_docs: list[dict[str, Any]]
+    relevant_docs: list[dict[str, Any]]
     fallback_used: bool
     draft_answer: str
+
     final_answer: str
     steps_executed: List[str]
     start_time: float
     latency_ms: float
+    sources: list[dict[str, Any]]
 
+
+def build_sources(relevant_docs: list[dict]) -> list[dict]:
+
+    sources = []
+    seen = set()
+
+    for doc in relevant_docs:
+
+        key = (
+            doc["document_id"],
+            doc["page_number"]
+        )
+
+        if key in seen:
+            continue
+
+        seen.add(key)
+
+        sources.append({
+            "document_id": doc["document_id"],
+            "filename": doc["filename"],
+            "page_number": doc["page_number"]
+        })
+
+    return sources
 
 def _get_llm() -> ChatGoogleGenerativeAI | None:
     api_key = os.getenv("GOOGLE_API_KEY")
@@ -97,75 +129,124 @@ def route_after_cache(state: AssistantState) -> str:
     return "unmask_pii" if state.get("cache_hit") else "retrieve"
 
 
-def node_retrieve(state: AssistantState) -> Dict[str, Any]:
-    q_words = set(state["sanitized_query"].lower().split())
-    scored = []
-    for doc in SAMPLE_DOCS:
-        doc_words = set(doc["content"].lower().split()) | {doc["topic"]}
-        overlap = len(q_words & doc_words)
-        scored.append((overlap, doc["content"]))
-    scored.sort(key=lambda x: x[0], reverse=True)
-    top_docs = [content for overlap, content in scored[:2] if overlap > 0]
 
-    steps = list(state.get("steps_executed", [])) + ["retrieve"]
+def node_retrieve(state: AssistantState) -> Dict[str, Any]:
+
+    db = SessionLocal()
+
+    try:
+        # 3. Retrieve top 5 relevant chunks
+        retrieved_docs = search_similar_chunks(
+            db=db,
+            query_embedding=query_embedding,
+            top_k=5
+        )
+    finally:
+        db.close()
+
+    # 4. Track executed step
+    steps = list(state.get("steps_executed", []))
+    steps.append("retrieve")
+
     return {
-        "retrieved_docs": top_docs,
-        "steps_executed": steps,
+        "retrieved_docs": retrieved_docs,
+        "steps_executed": steps
     }
 
+
+ 
 def node_grade_docs(state: AssistantState) -> Dict[str, Any]:
+
     llm = _get_llm()
-    relevant: List[str] = []
+    relevant = []
 
-    if llm is not None:
-        grader = llm.with_structured_output(RelevanceGrade)
-        for doc in state["retrieved_docs"]:
-            verdict = grader.invoke(
-                f"Question: {state['sanitized_query']}\n"
-                f"Context Chunk: {doc}\n"
-                f"Does this chunk help answer the question?"
-            )
-            if verdict.is_relevant:
-                relevant.append(doc)
-    else:
-        # Local fallback grading without API key
-        q_lower = state["sanitized_query"].lower()
-        for doc in state["retrieved_docs"]:
-            if any(word in doc.lower() for word in q_lower.split() if len(word) > 3):
-                relevant.append(doc)
+    if llm is None:
+        raise RuntimeError(
+            "LLM is unavailable. Cannot perform relevance grading."
+        )
 
-    steps = list(state.get("steps_executed", [])) + ["grade_documents"]
+    grader = llm.with_structured_output(RelevanceGrade)
+
+    for doc in state["retrieved_docs"]:
+
+        verdict = grader.invoke(
+            f"""
+            Question: {state['sanitized_query']}
+
+            Context Chunk: {doc['content']}
+
+            Does this chunk contain information that helps
+            answer the question?
+            """
+        )
+
+        if verdict.is_relevant:
+            relevant.append(doc)
+
+    steps = list(state.get("steps_executed", []))
+    steps.append("grade_docs")
+
     return {
         "relevant_docs": relevant,
-        "steps_executed": steps,
+        "steps_executed": steps
     }
 
 
-def route_after_grading(state: AssistantState) -> str:
-    return "generate_grounded" if len(state.get("relevant_docs", [])) > 0 else "fallback_response"
+def route_after_grading(state: AssistantState):
+
+    if state.get("relevant_docs"):
+        return "generate_grounded"
+
+    return "fallback"
+
 
 
 def node_generate_grounded(state: AssistantState) -> Dict[str, Any]:
-    context = "\n- ".join(state["relevant_docs"])
+
     llm = _get_llm()
 
-    if llm is not None:
-        prompt = (
-            "Answer the user's question strictly using the verified policy context below. "
-            "Do not invent facts outside the context.\n\n"
-            f"Verified Context:\n- {context}\n\n"
-            f"Question: {state['sanitized_query']}"
-        )
-        answer = llm.invoke(prompt).content
-    else:
-        answer = f"Based on verified internal records: {context}"
+    context_parts = []
 
-    semantic_cache.store(state["sanitized_query"], answer)
-    steps = list(state.get("steps_executed", [])) + ["generate_grounded"]
+    for index, doc in enumerate(state["relevant_docs"], start=1):
+        context_parts.append(
+            f"""
+            [Source {index}]
+            Filename: {doc['filename']}
+            Page: {doc['page_number']}
+            Chunk: {doc['content']}
+            """
+        )
+
+    context = "\n\n".join(context_parts)
+
+    prompt = f"""
+    You are a document-grounded knowledge assistant.
+
+    Answer the question using ONLY the provided context.
+
+    Rules:
+    1. Do not use outside knowledge.
+    2. Do not invent facts.
+    3. If information is insufficient, say so.
+    4. Refer to supporting sources using their source numbers,
+       such as [Source 1] or [Source 2].
+
+    Context:
+    {context}
+
+    Question:
+    {state['sanitized_query']}
+    """
+
+    response = llm.invoke(prompt)
+
+    steps = list(state.get("steps_executed", []))
+    steps.append("generate_grounded")
+
     return {
-        "draft_answer": answer,
-        "fallback_used": False,
-        "steps_executed": steps,
+        "draft_answer": response.content,
+        "sources": build_sources(state["relevant_docs"]),
+        "steps_executed": steps
     }
 
 def node_fallback_response(state: AssistantState) -> Dict[str, Any]:
