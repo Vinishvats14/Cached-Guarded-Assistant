@@ -52,13 +52,12 @@ def search_similar_chunks(
     stmt = (
         select(
             DocumentChunk,
-            Document.filename,
-            distance.label("distance")
+            Document.storage_path,
+            Document.document_metadata,
+            distance.label("distance"),
         )
         .join(Document, Document.id == DocumentChunk.document_id)
         .where(distance <= (1 - similarity_threshold))
-        .order_by(distance)
-        .limit(top_k)
     )
 
     # Optional: search within one specific document
@@ -71,11 +70,10 @@ def search_similar_chunks(
 
     retrieved_chunks = []
 
-    for chunk, storage_path, distance_score in results:
-        filename = (
-            Document.document_metadata
-            if False
-            else (Path(storage_path).name if storage_path else None)
+    for chunk, storage_path, doc_metadata, distance_score in results:
+        metadata = doc_metadata or {}
+        filename = metadata.get("filename") or (
+            Path(storage_path).name if storage_path else f"document-{chunk.document_id}"
         )
         retrieved_chunks.append({
             "document_id": chunk.document_id,

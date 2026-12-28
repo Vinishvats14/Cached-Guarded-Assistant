@@ -131,11 +131,12 @@ def route_after_cache(state: AssistantState) -> str:
 
 
 def node_retrieve(state: AssistantState) -> Dict[str, Any]:
+    query_embedding = generate_embedding(state["sanitized_query"])
 
     db = SessionLocal()
 
     try:
-        # 3. Retrieve top 5 relevant chunks
+        # Retrieve top 5 relevant chunks
         retrieved_docs = search_similar_chunks(
             db=db,
             query_embedding=query_embedding,
@@ -197,7 +198,7 @@ def route_after_grading(state: AssistantState):
     if state.get("relevant_docs"):
         return "generate_grounded"
 
-    return "fallback"
+    return "fallback_response"
 
 
 
@@ -239,12 +240,22 @@ def node_generate_grounded(state: AssistantState) -> Dict[str, Any]:
     """
 
     response = llm.invoke(prompt)
+    answer_text = (
+        response.content
+        if isinstance(response.content, str)
+        else "".join(
+            part.get("text", "") if isinstance(part, dict) else str(part)
+            for part in response.content
+        )
+    )
+
+    semantic_cache.store(state["sanitized_query"], answer_text)
 
     steps = list(state.get("steps_executed", []))
     steps.append("generate_grounded")
 
     return {
-        "draft_answer": response.content,
+        "draft_answer": answer_text,
         "sources": build_sources(state["relevant_docs"]),
         "steps_executed": steps
     }

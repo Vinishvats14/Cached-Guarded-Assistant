@@ -1,4 +1,5 @@
 from fastapi import BackgroundTasks, FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 import io
 import os
@@ -20,9 +21,21 @@ from sqlalchemy.orm import Session
 from database.connection import get_db
 from database.models import Document
 from graph_pipeline import assistant_app, semantic_cache
-from ingestion.indexer import index_document
 
 app = FastAPI(title="Reliability-First Knowledge Assistant")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+    ],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 class SourceReference(BaseModel):
     document_id: int
@@ -43,6 +56,15 @@ class DocumentUploadResponse(BaseModel):
     filename: str
     status: str
     message: str
+
+
+class DocumentSummary(BaseModel):
+    id: int
+    filename: str
+    content_type: str
+    file_size_bytes: int | None
+    status: str
+    created_at: str
 
 MAX_FILE_SIZE = 20 * 1024 * 1024  # 20 MB
 
@@ -161,6 +183,30 @@ def ask_knowledge_assistant(payload: AskRequest):
             "steps_executed": result["steps_executed"],
         }
     )
+
+
+@app.get("/documents", response_model=list[DocumentSummary])
+def list_documents(db: Session = Depends(get_db)):
+    documents = db.query(Document).order_by(Document.created_at.desc()).all()
+    results: list[DocumentSummary] = []
+
+    for doc in documents:
+        metadata = doc.document_metadata or {}
+        filename = metadata.get("filename") or (
+            Path(doc.storage_path).name if doc.storage_path else f"document-{doc.id}"
+        )
+        results.append(
+            DocumentSummary(
+                id=doc.id,
+                filename=filename,
+                content_type=doc.content_type,
+                file_size_bytes=doc.file_size_bytes,
+                status=doc.status,
+                created_at=doc.created_at.isoformat() if doc.created_at else "",
+            )
+        )
+
+    return results
 
 
 @app.get("/metrics")
